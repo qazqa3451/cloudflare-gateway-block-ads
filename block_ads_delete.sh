@@ -3,7 +3,7 @@
 # Replace these variables with your actual Cloudflare API token and account ID
 API_TOKEN="$API_TOKEN"
 ACCOUNT_ID="$ACCOUNT_ID"
-PREFIX="Block ads"
+PREFIX="TPP variant 8 AdBlock"
 MAX_RETRIES=10
 
 # Define error function
@@ -35,7 +35,7 @@ curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X DELETE "https://api.clou
 
 # Delete all lists with $PREFIX in name
 echo "Deleting lists..."
-for list_id in $(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" '.result | map(select(.name | contains($PREFIX))) | .[].id'); do
+for list_id in $(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" '.result | map(select(.name | startswith($PREFIX + " - "))) | .[].id'); do
     echo "Deleting list ${list_id}..."
     curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X DELETE "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/lists/${list_id}" \
         -H "Authorization: Bearer ${API_TOKEN}" \

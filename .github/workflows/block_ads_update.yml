@@ -23,9 +23,9 @@ jobs:
         env:
           API_TOKEN: ${{ secrets.CLOUDFLARE_TOKEN }}
           ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LAB_USER_EMAIL: ${{ secrets.LAB_USER_EMAIL }}
         run: |
-          test -n "$API_TOKEN" && test -n "$ACCOUNT_ID"
+          test -n "$API_TOKEN" && test -n "$ACCOUNT_ID" && test -n "$LAB_USER_EMAIL"
           bash block_ads.sh
       - name: Notify Telegram on failure
         if: failure()

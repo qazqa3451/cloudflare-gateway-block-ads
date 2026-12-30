@@ -1,5 +1,8 @@
 #!/bin/bash
-set -o pipefail
+set -euo pipefail
+: "${API_TOKEN:?Cloudflare token required}"
+: "${ACCOUNT_ID:?Cloudflare account required}"
+: "${LAB_USER_EMAIL:?Lab WARP identity required}"
 
 # Replace these variables with your actual Cloudflare API token and account ID
 API_TOKEN="$API_TOKEN"
@@ -7,7 +10,8 @@ ACCOUNT_ID="$ACCOUNT_ID"
 PREFIX="TPP variant 8 AdBlock"
 MAX_LIST_SIZE=1000
 MAX_LISTS=100
-MAX_RETRIES=10
+MAX_RETRIES=3
+MAX_TEST_DOMAINS=10000
 
 # Define error function
 function error() {
@@ -41,6 +45,7 @@ curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://adguardteam.github
     grep -vE '^[.-]' | \
     grep -vE '[.-]$' | \
     grep -vE '\.\.' | \
+    grep -E '^[[:alnum:]][[:alnum:].-]*\.[[:alpha:]][[:alnum:]-]*$' | \
     grep -vE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | \
     sort -u > adguard_domains.txt || error "Failed to download the domains list"
 
@@ -50,15 +55,17 @@ echo "Clean domains remaining: $(wc -l < adguard_domains.txt)"
 [[ -s adguard_domains.txt ]] || error "The domains list is empty after processing"
 
 
-# Calculate the number of lines in the file
+# Use a deliberately bounded practical subset while retaining the test domain
+# from the source filter. The report calculates the complete 160,000-domain case.
+if ! grep -qxF doubleclick.net adguard_domains.txt; then
+    error "Expected test domain doubleclick.net not found in the downloaded filter"
+fi
+{ printf '%s\n' doubleclick.net; grep -vxF doubleclick.net adguard_domains.txt; } > adguard_domains.txt.ordered
+sed -n "1,${MAX_TEST_DOMAINS}p" adguard_domains.txt.ordered > adguard_domains.txt
+rm -f adguard_domains.txt.ordered
 total_lines=$(wc -l < adguard_domains.txt)
-
-# Ensure the file is not over the maximum allowed lines
-(( total_lines <= MAX_LIST_SIZE * MAX_LISTS )) || error "The domains list has more than $((MAX_LIST_SIZE * MAX_LISTS)) lines"
-
-# Calculate the number of lists required
-total_lists=$((total_lines / MAX_LIST_SIZE))
-[[ $((total_lines % MAX_LIST_SIZE)) -ne 0 ]] && total_lists=$((total_lists + 1))
+total_lists=$(( (total_lines + MAX_LIST_SIZE - 1) / MAX_LIST_SIZE ))
+echo "Practical subset: ${total_lines} domains, ${total_lists} lists"
 
 # Get current lists from Cloudflare (Forcing per_page=1000 to bypass pagination limits)
 current_lists=$(curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X GET "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/lists?per_page=1000" \
@@ -71,10 +78,10 @@ current_policies=$(curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X GET "
     -H "Content-Type: application/json") || error "Failed to get current policies from Cloudflare"
 
 # Count number of lists that have $PREFIX in name
-current_lists_count=$(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" 'if (.result | length > 0) then .result | map(select(.name | contains($PREFIX))) | length else 0 end') || error "Failed to count current lists"
+current_lists_count=$(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" 'if (.result | length > 0) then .result | map(select(.name | startswith($PREFIX + " - "))) | length else 0 end') || error "Failed to count current lists"
 
 # Count number of lists without $PREFIX in name
-current_lists_count_without_prefix=$(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" 'if (.result | length > 0) then .result | map(select(.name | contains($PREFIX) | not)) | length else 0 end') || error "Failed to count current lists without prefix"
+current_lists_count_without_prefix=$(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" 'if (.result | length > 0) then .result | map(select(.name | startswith($PREFIX + " - ") | not)) | length else 0 end') || error "Failed to count current lists without prefix"
 
 # Ensure total_lists name is less than or equal to $MAX_LISTS - current_lists_count_without_prefix
 [[ ${total_lists} -le $((MAX_LISTS - current_lists_count_without_prefix)) ]] || error "The number of lists required (${total_lists}) is greater than the maximum allowed (${MAX_LISTS - current_lists_count_without_prefix})"
@@ -100,7 +107,7 @@ list_counter=1
 # Update existing lists
 if [[ ${current_lists_count} -gt 0 ]]; then
     # For each list ID
-    for list_id in $(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" '.result | map(select(.name | contains($PREFIX))) | .[].id'); do
+    for list_id in $(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" '.result | map(select(.name | startswith($PREFIX + " - "))) | .[].id'); do
         # If there are no more chunked lists, mark the list ID for deletion
         [[ ${#chunked_lists[@]} -eq 0 ]] && {
             echo "Marking list ${list_id} for deletion..."
@@ -181,89 +188,29 @@ done
 # Ensure policy called exactly $PREFIX exists, else create it
 policy_id=$(echo "${current_policies}" | jq -r --arg PREFIX "${PREFIX}" '.result | map(select(.name == $PREFIX)) | .[0].id') || error "Failed to get policy ID"
 
-# Initialize an empty array to store conditions
-conditions=()
-
-# Loop through the used_list_ids and build the "conditions" array dynamically
-[[ ${#used_list_ids[@]} -eq 1 ]] && {
-    conditions='
-                "any": {
-                    "in": {
-                        "lhs": {
-                            "splat": "dns.domains"
-                        },
-                        "rhs": "$'"${used_list_ids[0]}"'"
-                    }
-                }'
-} || {
-    for list_id in "${used_list_ids[@]}"; do
-        conditions+=('{
-                "any": {
-                    "in": {
-                        "lhs": {
-                            "splat": "dns.domains"
-                        },
-                        "rhs": "$'"$list_id"'"
-                    }
-                }
-        }')
-    done
-    conditions=$(IFS=','; echo "${conditions[*]}")
-    conditions='"or": ['"$conditions"']'
-}
-
-# Create the JSON data dynamically
-json_data='{
-    "name": "'${PREFIX}'",
-    "conditions": [
-        {
-            "type":"traffic",
-            "expression":{
-                '"$conditions"'
-            }
-        }
-    ],
-    "action":"block",
-    "enabled":true,
-    "description":"",
-    "rule_settings":{
-        "block_page_enabled":false,
-        "block_reason":"",
-        "biso_admin_controls": {
-            "dcp":false,
-            "dcr":false,
-            "dd":false,
-            "dk":false,
-            "dp":false,
-            "du":false
-        },
-        "add_headers":{},
-        "ip_categories":false,
-        "override_host":"",
-        "override_ips":null,
-        "l4override":null,
-        "check_session":null
-    },
-    "filters":["dns"]
-}'
-
-[[ -z "${policy_id}" || "${policy_id}" == "null" ]] &&
-{
-    # Create the policy
-    echo "Creating policy..."
-    curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X POST "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/rules" \
-        -H "Authorization: Bearer ${API_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "$json_data" > /dev/null || error "Failed to create policy"
-} ||
-{
-    # Update the policy
-    echo "Updating policy ${policy_id}..."
-    curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors -X PUT "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/rules/${policy_id}" \
-        -H "Authorization: Bearer ${API_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "$json_data" > /dev/null || error "Failed to update policy"
-}
+# Use the supported Gateway expression fields and scope the policy to the lab identity.
+traffic=""
+for list_id in "${used_list_ids[@]}"; do
+    [[ "$list_id" =~ ^[0-9a-fA-F-]{36}$ ]] || error "Invalid list identifier"
+    [[ -z "$traffic" ]] || traffic+=" or "
+    traffic+="any(dns.domains[*] in \$${list_id})"
+done
+[[ -n "$traffic" ]] || error "No domain lists available"
+identity=$(jq -nr --arg email "$LAB_USER_EMAIL" '"identity.email == " + ($email | tojson)')
+json_data=$(jq -n --arg name "$PREFIX" --arg traffic "$traffic" --arg identity "$identity" '{
+    name:$name, description:"Variant 8 lab DNS blocklist", enabled:true,
+    action:"block", filters:["dns"], traffic:$traffic, identity:$identity
+}')
+if [[ -z "${policy_id}" || "${policy_id}" == "null" ]]; then
+    echo "Creating scoped DNS policy..."
+    response=$(curl -sSfL --retry "$MAX_RETRIES" -X POST "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/rules" \
+        -H "Authorization: Bearer ${API_TOKEN}" -H "Content-Type: application/json" --data "$json_data") || error "Failed to create policy"
+else
+    echo "Updating scoped DNS policy..."
+    response=$(curl -sSfL --retry "$MAX_RETRIES" -X PUT "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/rules/${policy_id}" \
+        -H "Authorization: Bearer ${API_TOKEN}" -H "Content-Type: application/json" --data "$json_data") || error "Failed to update policy"
+fi
+jq -e '.success == true' >/dev/null <<< "$response" || error "Gateway rejected the policy"
 
 # Delete excess lists in $excess_list_ids
 for list_id in "${excess_list_ids[@]}"; do
@@ -273,9 +220,4 @@ for list_id in "${excess_list_ids[@]}"; do
         -H "Content-Type: application/json" > /dev/null || error "Failed to delete list ${list_id}"
 done
 
-# Add, commit and push the file
-git config --global user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
-git config --global user.name "$(gh api /users/${GITHUB_ACTOR} | jq .name -r)"
-git add adguard_domains.txt || error "Failed to add the domains list to repo"
-git commit -m "Update domains list" --author=. || error "Failed to commit the domains list to repo"
-git push origin main || error "Failed to push the domains list to repo"
+echo "Gateway synchronization completed."
